@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Sparkles, Copy, Check, ChevronRight, MessageSquare, ListTodo, Info } from "lucide-react";
 import { BulletImprovement, ImproveBulletResponse } from "../types";
+import { postJsonWithRetry } from "../utils/api";
 
 interface BulletImproverProps {
   jobDescription?: string;
@@ -27,21 +28,17 @@ export default function BulletImprover({ jobDescription }: BulletImproverProps) 
     setResults([]);
 
     try {
-      const response = await fetch("/api/improve-bullet", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJsonWithRetry<ImproveBulletResponse>(
+        "/api/improve-bullet",
+        {
           bullet: textToImprove,
           jobDescription: jobDescription || "",
-        }),
-      });
-
-      if (!response.ok) {
-        const errData = await response.json();
-        throw new Error(errData.error || "Error al mejorar la viñeta.");
-      }
-
-      const data: ImproveBulletResponse = await response.json();
+        },
+        {
+          retries: 2,
+          fallbackErrorMessage: "Error al mejorar la viñeta.",
+        }
+      );
       setResults(data.mejoras || []);
     } catch (err: any) {
       console.error(err);

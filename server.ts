@@ -20,12 +20,25 @@ setGlobalDispatcher(
 );
 
 const app = express();
-const PORT = 3000;
+const PORT = process.env.RENDER ? Number(process.env.PORT || 3000) : 3000;
+
+// Prevent unhandled rejections from crashing the server mid-request
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled Rejection:", reason);
+});
+
+function sanitizeKey(raw: string): string {
+  return raw.trim().replace(/^["']|["']$/g, "").trim();
+}
 
 // Robust API key loader to handle both environment variables and Render's "Secret Files"
 function getApiKey(): string {
   if (process.env.GEMINI_API_KEY) {
-    return process.env.GEMINI_API_KEY;
+    const cleaned = sanitizeKey(process.env.GEMINI_API_KEY);
+    if (cleaned) {
+      process.env.GEMINI_API_KEY = cleaned;
+      return cleaned;
+    }
   }
 
   // Render secret file paths and generic fallbacks
@@ -40,15 +53,14 @@ function getApiKey(): string {
     try {
       const resolvedPath = path.resolve(p);
       if (fs.existsSync(resolvedPath)) {
-        const content = fs.readFileSync(resolvedPath, "utf8").trim();
+        const content = sanitizeKey(fs.readFileSync(resolvedPath, "utf8"));
         if (content) {
           console.log(`Loaded API key from secret file: ${p}`);
-          // Inject it into process.env so all existing routes check pass
           process.env.GEMINI_API_KEY = content;
           return content;
         }
       }
-    } catch (e) {
+    } catch {
       // Ignore reading errors
     }
   }
@@ -56,39 +68,51 @@ function getApiKey(): string {
   return "";
 }
 
-// Initialize Gemini Client
-const apiKey = getApiKey();
-if (!apiKey) {
-  console.warn("WARNING: GEMINI_API_KEY is missing (checked environment variables and /etc/secrets/DefaultGeminiAPIKey).");
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedApiKey = "";
+
+function getAiClient(): GoogleGenAI {
+  const currentKey = getApiKey();
+  if (!currentKey) {
+    throw new Error("API_KEY_MISSING: La API Key de Gemini no está configurada.");
+  }
+  if (!cachedAiClient || cachedApiKey !== currentKey) {
+    cachedApiKey = currentKey;
+    cachedAiClient = new GoogleGenAI({
+      apiKey: currentKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+        timeout: 180000, // 3 minutes in milliseconds
+      },
+    });
+  }
+  return cachedAiClient;
 }
 
-const ai = new GoogleGenAI({
-  apiKey: apiKey,
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
-    timeout: 300000, // 5 minutes in milliseconds
-  },
-});
+// Log API key presence at startup
+if (!getApiKey()) {
+  console.warn("WARNING: GEMINI_API_KEY is missing (checked environment variables and /etc/secrets/DefaultGeminiAPIKey).");
+}
 
 async function generateContentWithRetry(params: {
   contents: any;
   config: any;
   model?: string;
 }): Promise<any> {
-  const modelsToTry = [
-    params.model || "gemini-3.8-flash",
-    "gemini-flash-latest",
-    "gemini-3.1-flash-lite",
-  ];
-  
+  const ai = getAiClient();
+  const primaryModel = params.model || "gemini-4-hydrogen";
+  const modelsToTry = Array.from(
+    new Set([primaryModel, "gemini-4-hydrogen", "gemini-3.1-flash-lite"])
+  );
+
   let lastError: any = null;
-  
+
   for (const model of modelsToTry) {
-    let attempts = 3;
-    let delay = 1000; // 1 second initial delay
-    
+    let attempts = 2;
+    let delay = 1000;
+
     while (attempts > 0) {
       try {
         console.log(`Attempting generateContent using model: ${model} (attempts remaining: ${attempts})`);
@@ -101,26 +125,32 @@ async function generateContentWithRetry(params: {
       } catch (err: any) {
         lastError = err;
         const errMessage = err?.message || String(err);
-        const isTransient = 
-          errMessage.includes("503") || 
-          errMessage.includes("UNAVAILABLE") || 
-          errMessage.includes("high demand") || 
-          errMessage.includes("429") || 
+
+        // Fail fast on invalid API key so we don't waste time across models
+        if (errMessage.includes("API key not valid") || errMessage.includes("API_KEY_INVALID")) {
+          throw err;
+        }
+
+        const isTransient =
+          errMessage.includes("503") ||
+          errMessage.includes("UNAVAILABLE") ||
+          errMessage.includes("high demand") ||
+          errMessage.includes("429") ||
           errMessage.includes("RESOURCE_EXHAUSTED");
-          
+
         if (isTransient) {
           console.warn(`Transient Gemini API error with ${model}: ${errMessage}. Retrying in ${delay}ms...`);
           await new Promise((resolve) => setTimeout(resolve, delay));
-          delay *= 2; // exponential backoff
+          delay *= 2;
           attempts--;
         } else {
           console.error(`Non-transient or configuration error with ${model}: ${errMessage}. Trying next model...`);
-          break; 
+          break;
         }
       }
     }
   }
-  
+
   throw lastError || new Error("Failed to generate content with Gemini API after retries.");
 }
 
@@ -135,8 +165,13 @@ function robustParseJson(text: string): any {
   return JSON.parse(cleaned);
 }
 
-app.use(express.json({ limit: "15mb" }));
-app.use(express.urlencoded({ limit: "15mb", extended: true }));
+app.use(express.json({ limit: "25mb" }));
+app.use(express.urlencoded({ limit: "25mb", extended: true }));
+
+// Lightweight health check endpoint for Render warm-up and monitoring
+app.get("/api/health", (_req, res) => {
+  res.json({ ok: true, timestamp: Date.now() });
+});
 
 // API: Evaluate CV against Job Description
 app.post("/api/evaluate", async (req, res) => {
@@ -265,7 +300,7 @@ Divide tus recomendaciones en viñetas simples y accionables bajo estos tres pil
     });
 
     const response = await generateContentWithRetry({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: contents,
       config: {
         systemInstruction: systemInstruction,
@@ -399,7 +434,7 @@ Contexto de la descripción del trabajo (opcional): "${jobDescription || 'No pro
 `;
 
     const response = await generateContentWithRetry({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: userPrompt,
       config: {
         systemInstruction: systemInstruction,
@@ -516,7 +551,7 @@ ${cvText}
 `;
 
     const response = await generateContentWithRetry({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: userPrompt,
       config: {
         systemInstruction: systemInstruction,
@@ -938,6 +973,25 @@ app.post("/api/stripe/sync-payment", async (req, res) => {
   }
 });
 
+// Express error handler (e.g. payload too large or malformed JSON)
+app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (!err) return next();
+  console.error("Express middleware error:", err);
+  if (err.type === "entity.too.large" || err.status === 413) {
+    return res.status(413).json({
+      error: "El archivo subido supera el tamaño máximo permitido (15 MB). Comprime tu PDF o sube un archivo más liviano.",
+    });
+  }
+  if (err.type === "entity.parse.failed" || err.status === 400) {
+    return res.status(400).json({
+      error: "Formato de solicitud inválido. Intenta recargar la página y volver a intentarlo.",
+    });
+  }
+  return res.status(err.status || 500).json({
+    error: err.message || "Error inesperado en el servidor.",
+  });
+});
+
 // Start server function and setup Vite or static serving
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
@@ -954,9 +1008,14 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
+
+  // Align timeouts with Render / Cloud Run reverse proxies to prevent premature socket resets ("Failed to fetch")
+  server.keepAliveTimeout = 120000;
+  server.headersTimeout = 125000;
+  server.requestTimeout = 300000;
 }
 
 startServer();

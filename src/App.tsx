@@ -55,6 +55,7 @@ import {
   claimPaymentManually,
 } from "./firebase";
 import { onAuthStateChanged, User as FirebaseUser } from "firebase/auth";
+import { postJsonWithRetry, warmUpServer } from "./utils/api";
 
 // Preserve initial URL search params across async auth and history state cleanups
 const INITIAL_URL_SEARCH = typeof window !== "undefined" ? window.location.search : "";
@@ -218,8 +219,9 @@ export default function App() {
     }
   }, [currentUser]);
 
-  // Load history from LocalStorage
+  // Load history from LocalStorage and warm up backend server
   useEffect(() => {
+    warmUpServer();
     try {
       const stored = localStorage.getItem("ats_scan_history");
       if (stored) {
@@ -282,6 +284,12 @@ export default function App() {
   };
 
   const processFile = (file: File) => {
+    const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setError("El archivo seleccionado supera los 15 MB. Por favor comprime tu PDF o sube un archivo más liviano.");
+      return;
+    }
+
     setUploadedFileName(file.name);
     setUploadedFileSize(formatBytes(file.size));
     setFileMimeType(file.type || "application/octet-stream");
@@ -345,24 +353,20 @@ export default function App() {
     setError(null);
 
     try {
-      const response = await fetch("/api/evaluate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ 
-          jobDescription, 
+      const result = await postJsonWithRetry<EvaluationResult>(
+        "/api/evaluate",
+        {
+          jobDescription,
           cvText,
           fileBase64,
           fileMimeType,
-          fileName: uploadedFileName
-        }),
-      });
-
-      if (!response.ok) {
-        const errData = await response.json();
-        throw new Error(errData.error || "Error al procesar la evaluación.");
-      }
-
-      const result: EvaluationResult = await response.json();
+          fileName: uploadedFileName,
+        },
+        {
+          retries: 2,
+          fallbackErrorMessage: "Error al procesar la evaluación.",
+        }
+      );
       setEvaluationResult(result);
       
       // Update cvText state with the extracted text from server to use it in Paso 3
@@ -430,18 +434,17 @@ export default function App() {
     setError(null);
 
     try {
-      const response = await fetch("/api/generate-optimized-cv", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jobDescription, cvText }),
-      });
-
-      if (!response.ok) {
-        const errData = await response.json();
-        throw new Error(errData.error || "Error al generar la optimización total.");
-      }
-
-      const result = await response.json();
+      const result = await postJsonWithRetry<{
+        optimizedCvDraft: string;
+        summaryOfImprovements: string;
+      }>(
+        "/api/generate-optimized-cv",
+        { jobDescription, cvText },
+        {
+          retries: 2,
+          fallbackErrorMessage: "Error al generar la optimización total.",
+        }
+      );
       setOptimizedCv(result);
       setStep(3);
     } catch (err: any) {
@@ -460,18 +463,16 @@ export default function App() {
     setCustomBulletResults([]);
 
     try {
-      const response = await fetch("/api/improve-bullet", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bullet: bulletToImprove, jobDescription }),
-      });
-
-      if (!response.ok) {
-        const errData = await response.json();
-        throw new Error(errData.error || "Error al mejorar la viñeta.");
-      }
-
-      const data = await response.json();
+      const data = await postJsonWithRetry<{
+        mejoras: Array<{ version: string; explicacion: string }>;
+      }>(
+        "/api/improve-bullet",
+        { bullet: bulletToImprove, jobDescription },
+        {
+          retries: 2,
+          fallbackErrorMessage: "Error al mejorar la viñeta.",
+        }
+      );
       setCustomBulletResults(data.mejoras || []);
     } catch (err: any) {
       console.error(err);
