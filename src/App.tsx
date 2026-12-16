@@ -42,7 +42,6 @@ import AtsCheckerLogo from "./components/AtsCheckerLogo";
 import AuthModal from "./components/AuthModal";
 import PricingModal from "./components/PricingModal";
 import EmailVerificationNotice from "./components/EmailVerificationNotice";
-import SyncPaymentModal from "./components/SyncPaymentModal";
 import {
   auth,
   subscribeUserProfile,
@@ -52,10 +51,9 @@ import {
   UserProfile,
   syncUserProfile,
   processStripePaymentSession,
-  claimPaymentManually,
 } from "./firebase";
 import { onAuthStateChanged, User as FirebaseUser } from "firebase/auth";
-import { postJsonWithRetry, warmUpServer } from "./utils/api";
+import { fetchWithAuth, postJsonWithRetry, warmUpServer } from "./utils/api";
 
 // Preserve initial URL search params across async auth and history state cleanups
 const INITIAL_URL_SEARCH = typeof window !== "undefined" ? window.location.search : "";
@@ -98,86 +96,48 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalInitialMode, setAuthModalInitialMode] = useState<"login" | "register">("login");
   const [pricingModalOpen, setPricingModalOpen] = useState(false);
-  const [syncPaymentModalOpen, setSyncPaymentModalOpen] = useState(false);
   const [successNotification, setSuccessNotification] = useState<string | null>(null);
+  const reconciledSessionRef = useRef<string | null>(null);
 
-  // Helper to reconcile any pending Stripe payment (from URL, session storage, or recent checkout)
+  // Strictly verify Stripe payment session with backend API before crediting account
   const reconcileStripePayment = async (user: FirebaseUser) => {
     try {
-      // 1. Check initial or current URL parameters
       const searchString = INITIAL_URL_SEARCH || (typeof window !== "undefined" ? window.location.search : "");
       const params = new URLSearchParams(searchString);
       const isPaymentSuccess = params.get("payment") === "success" || params.get("stripe_success") === "true";
-      const sessionId = params.get("session_id") || "";
-      const planKey = params.get("plan") || "basico";
+      const sessionId = (params.get("session_id") || "").trim();
 
-      if (isPaymentSuccess) {
-        if (typeof window !== "undefined") {
-          window.history.replaceState({}, document.title, window.location.pathname);
-        }
-        const result = await processStripePaymentSession(user.uid, sessionId, planKey);
-        try {
-          localStorage.removeItem("pending_stripe_session");
-          localStorage.removeItem("pending_stripe_checkout");
-        } catch {
-          // Ignore storage errors
-        }
-
-        if (result.alreadyProcessed) {
-          setSuccessNotification("Este pago ya fue acreditado previamente a tu cuenta.");
-        } else {
-          setSuccessNotification(
-            `¡Pago acreditado con éxito! Se sumaron +${result.creditsAdded} revisiones acumulables (${result.planName}).`
-          );
-        }
-        setTimeout(() => setSuccessNotification(null), 9000);
+      if (!isPaymentSuccess || !sessionId) {
         return;
       }
 
-      // 2. Check pending_stripe_session from previous unauthenticated redirect
-      const pendingSessionStr = localStorage.getItem("pending_stripe_session");
-      if (pendingSessionStr) {
-        try {
-          const pending = JSON.parse(pendingSessionStr);
-          localStorage.removeItem("pending_stripe_session");
-          const result = await processStripePaymentSession(user.uid, pending.sessionId, pending.planKey);
-          if (!result.alreadyProcessed) {
-            setSuccessNotification(
-              `¡Pago de Stripe acreditado con éxito! Se han sumado +${result.creditsAdded} revisiones acumulables (${result.planName}).`
-            );
-            setTimeout(() => setSuccessNotification(null), 9000);
-          }
-          return;
-        } catch (e) {
-          console.error("Error processing pending session:", e);
-        }
+      if (reconciledSessionRef.current === sessionId) {
+        return;
+      }
+      reconciledSessionRef.current = sessionId;
+
+      if (typeof window !== "undefined") {
+        window.history.replaceState({}, document.title, window.location.pathname);
       }
 
-      // 3. Check pending_stripe_checkout (saved when user clicked payment button before leaving to Stripe)
-      const pendingCheckoutStr = localStorage.getItem("pending_stripe_checkout");
-      if (pendingCheckoutStr) {
-        try {
-          const checkout = JSON.parse(pendingCheckoutStr);
-          // If clicked in the last 4 hours, auto-claim
-          const isRecent = checkout.timestamp && Date.now() - checkout.timestamp < 1000 * 60 * 240;
-          if (isRecent) {
-            localStorage.removeItem("pending_stripe_checkout");
-            const result = await claimPaymentManually(
-              user.uid,
-              checkout.planId || "basico",
-              "Acreditación automática tras retorno de pasarela Stripe"
-            );
-            setSuccessNotification(
-              `¡Detectamos tu pago en Stripe! Se sumaron +${result.creditsAdded} revisiones acumulables (${result.planName}).`
-            );
-            setTimeout(() => setSuccessNotification(null), 9000);
-          }
-        } catch (e) {
-          console.error("Error reading pending checkout:", e);
-        }
+      const result = await processStripePaymentSession(user.uid, sessionId);
+
+      if (!result.success) {
+        setError(result.message || "No se pudo verificar el pago en Stripe.");
+        return;
       }
+
+      if (result.alreadyProcessed) {
+        setSuccessNotification("Este pago ya fue acreditado previamente a tu cuenta.");
+      } else {
+        setSuccessNotification(
+          `¡Pago verificado y acreditado con éxito! Se sumaron +${result.creditsAdded} revisiones acumulables (${result.planName}).`
+        );
+      }
+      setTimeout(() => setSuccessNotification(null), 9000);
     } catch (err) {
       console.error("Error in reconcileStripePayment:", err);
+      setError("Ocurrió un problema al verificar tu pago con Stripe. Intenta recargar la página.");
     }
   };
 
@@ -498,228 +458,167 @@ export default function App() {
   const handleDownloadDocx = async () => {
     if (!optimizedCv) return;
     try {
-      const response = await fetch("/api/download-docx", {
+      const safeBaseName = (uploadedFileName || "curriculum")
+        .replace(/\.[^/.]+$/, "")
+        .replace(/[^a-zA-Z0-9._-]/g, "_")
+        .slice(0, 60);
+      const downloadFileName = `cv_optimizado_usa_${safeBaseName || "curriculum"}.doc`;
+
+      const response = await fetchWithAuth("/api/download-docx", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           cvDraftMarkdown: optimizedCv.optimizedCvDraft,
-          fileName: `cv_optimizado_usa_${(uploadedFileName || "curriculum").replace(/\.[^/.]+$/, "")}.doc`
+          fileName: downloadFileName,
         }),
       });
       if (!response.ok) {
-        throw new Error("No se pudo descargar el archivo de Word.");
+        const errData = await response.json().catch(() => null);
+        throw new Error(errData?.error || "No se pudo descargar el archivo de Word.");
       }
       const blob = await response.blob();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `cv_optimizado_usa_${(uploadedFileName || "curriculum").replace(/\.[^/.]+$/, "")}.doc`;
+      a.download = downloadFileName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       window.URL.revokeObjectURL(url);
     } catch (err: any) {
       console.error("Error downloading doc:", err);
-      setError("Ocurrió un error al descargar el archivo Word (.doc).");
+      setError(err?.message || "Ocurrió un error al descargar el archivo Word (.doc).");
     }
   };
+
+  const escapeHtml = (input: string): string =>
+    input
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
 
   const handlePrintPdf = () => {
     if (!optimizedCv) return;
     try {
-      // Clean up markdown newlines
       const cleanedCv = (optimizedCv.optimizedCvDraft || "")
         .replace(/\\N/gi, "\n")
         .replace(/\\n/gi, "\n")
         .replace(/\\r/gi, "")
         .trim();
 
-      // Open a clean blank tab
-      const printWindow = window.open("", "_blank");
-      if (!printWindow) {
-        // Fallback to standard window.print if popup is blocked
-        window.print();
-        return;
-      }
+      const lines = cleanedCv.split("\n");
+      let html = "";
+      let inList = false;
 
-      const fileTitle = `CV_Optimizado_${(uploadedFileName || "USA").replace(/\.[^/.]+$/, "")}`;
+      const flushList = () => {
+        if (inList) {
+          html += "</ul>";
+          inList = false;
+        }
+      };
 
-      const printHtml = `
-<!DOCTYPE html>
+      const renderSafeInline = (text: string) =>
+        escapeHtml(text).replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>");
+
+      lines.forEach((line, index) => {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("# ")) {
+          flushList();
+          html += `<h1>${escapeHtml(trimmed.substring(2))}</h1>`;
+        } else if (trimmed.startsWith("## ")) {
+          flushList();
+          html += `<h2>${escapeHtml(trimmed.substring(3))}</h2>`;
+        } else if (trimmed.startsWith("### ")) {
+          flushList();
+          html += `<h3>${escapeHtml(trimmed.substring(4))}</h3>`;
+        } else if (trimmed.startsWith("* ") || trimmed.startsWith("- ")) {
+          if (!inList) {
+            html += "<ul>";
+            inList = true;
+          }
+          html += `<li>${renderSafeInline(trimmed.substring(2))}</li>`;
+        } else if (trimmed === "---") {
+          flushList();
+          html += "<hr />";
+        } else if (trimmed !== "") {
+          flushList();
+          const parsed = renderSafeInline(trimmed);
+          const isHeaderLine =
+            index < 8 &&
+            (trimmed.includes("|") ||
+              trimmed.includes("@") ||
+              trimmed.includes("•") ||
+              trimmed.includes("github.com") ||
+              trimmed.includes("linkedin.com"));
+          if (isHeaderLine) {
+            html += `<div class="contact-info">${parsed}</div>`;
+          } else {
+            html += `<p>${parsed}</p>`;
+          }
+        } else {
+          flushList();
+        }
+      });
+      flushList();
+
+      const safeTitle = escapeHtml(
+        `CV_Optimizado_${(uploadedFileName || "USA").replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9._-]/g, "_")}`
+      );
+
+      const printHtml = `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>${fileTitle}</title>
+  <title>${safeTitle}</title>
   <style>
-    @import url('https://fonts.googleapis.com/css2?family=Merriweather:ital,wght@0,300;0,400;0,700;1,300&display=swap');
-    
-    @page {
-      size: letter;
-      margin: 0.75in;
-    }
-    
-    body {
-      font-family: 'Merriweather', 'Georgia', 'Times New Roman', serif;
-      font-size: 10pt;
-      line-height: 1.4;
-      color: #000000;
-      margin: 0;
-      padding: 0;
-      background-color: white;
-      -webkit-print-color-adjust: exact;
-    }
-    
-    #content-container {
-      max-width: 800px;
-      margin: 0 auto;
-    }
-    
-    h1 {
-      font-size: 16pt;
-      font-weight: bold;
-      text-align: center;
-      margin-top: 0;
-      margin-bottom: 4px;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      color: #000000;
-    }
-    
-    .contact-info {
-      text-align: center;
-      font-size: 8.5pt;
-      color: #444444;
-      margin-bottom: 18px;
-      line-height: 1.3;
-    }
-    
-    h2 {
-      font-size: 10.5pt;
-      font-weight: bold;
-      color: #000000;
-      border-bottom: 1.5px solid #000000;
-      padding-bottom: 2px;
-      margin-top: 20px;
-      margin-bottom: 8px;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-    }
-    
-    h3 {
-      font-size: 10pt;
-      font-weight: bold;
-      margin-top: 10px;
-      margin-bottom: 4px;
-      color: #111111;
-    }
-    
-    p {
-      margin: 0 0 5px 0;
-      text-align: justify;
-    }
-    
-    ul {
-      margin: 0 0 8px 0;
-      padding-left: 18px;
-    }
-    
-    li {
-      margin-bottom: 3px;
-      list-style-type: disc;
-      text-align: justify;
-    }
-    
-    strong {
-      font-weight: bold;
-      color: #000000;
-    }
-    
-    hr {
-      border: none;
-      border-top: 1.5px solid #000000;
-      margin: 12px 0;
-    }
-
-    @media print {
-      body {
-        background-color: white;
-      }
-    }
+    @page { size: letter; margin: 0.75in; }
+    body { font-family: Georgia, 'Times New Roman', serif; font-size: 10pt; line-height: 1.4; color: #000000; margin: 0; padding: 0; background-color: white; -webkit-print-color-adjust: exact; }
+    #content-container { max-width: 800px; margin: 0 auto; }
+    h1 { font-size: 16pt; font-weight: bold; text-align: center; margin-top: 0; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.5px; color: #000000; }
+    .contact-info { text-align: center; font-size: 8.5pt; color: #444444; margin-bottom: 18px; line-height: 1.3; }
+    h2 { font-size: 10.5pt; font-weight: bold; color: #000000; border-bottom: 1.5px solid #000000; padding-bottom: 2px; margin-top: 20px; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px; }
+    h3 { font-size: 10pt; font-weight: bold; margin-top: 10px; margin-bottom: 4px; color: #111111; }
+    p { margin: 0 0 5px 0; text-align: justify; }
+    ul { margin: 0 0 8px 0; padding-left: 18px; }
+    li { margin-bottom: 3px; list-style-type: disc; text-align: justify; }
+    strong { font-weight: bold; color: #000000; }
+    hr { border: none; border-top: 1.5px solid #000000; margin: 12px 0; }
   </style>
 </head>
 <body>
-  <div id="content-container"></div>
-  <script>
-    const rawMarkdown = ${JSON.stringify(cleanedCv)};
-    const lines = rawMarkdown.split('\\n');
-    let html = '';
-    let inList = false;
-    
-    const flushList = () => {
-      if (inList) {
-        html += '</ul>';
-        inList = false;
-      }
-    };
-
-    const parseBold = (text) => {
-      return text.replace(/\\*\\*(.*?)\\*\\*/g, '<strong>$1</strong>');
-    };
-
-    lines.forEach((line, index) => {
-      const trimmed = line.trim();
-      if (trimmed.startsWith('# ')) {
-        flushList();
-        html += '<h1>' + trimmed.substring(2) + '</h1>';
-      } else if (trimmed.startsWith('## ')) {
-        flushList();
-        html += '<h2>' + trimmed.substring(3) + '</h2>';
-      } else if (trimmed.startsWith('### ')) {
-        flushList();
-        html += '<h3>' + trimmed.substring(4) + '</h3>';
-      } else if (trimmed.startsWith('* ') || trimmed.startsWith('- ')) {
-        if (!inList) {
-          html += '<ul>';
-          inList = true;
-        }
-        html += '<li>' + parseBold(trimmed.substring(2)) + '</li>';
-      } else if (trimmed === '---') {
-        flushList();
-        html += '<hr />';
-      } else if (trimmed !== '') {
-        flushList();
-        const parsed = parseBold(trimmed);
-        const isHeaderLine = index < 8 && (trimmed.includes('|') || trimmed.includes('@') || trimmed.includes('•') || trimmed.includes('github.com') || trimmed.includes('linkedin.com'));
-        if (isHeaderLine) {
-          html += '<div class="contact-info">' + parsed + '</div>';
-        } else {
-          html += '<p>' + parsed + '</p>';
-        }
-      } else {
-        flushList();
-      }
-    });
-    
-    flushList();
-    
-    document.getElementById('content-container').innerHTML = html;
-    
-    // Automatically trigger print dialog
-    window.onload = function() {
-      setTimeout(() => {
-        window.print();
-      }, 300);
-    };
-  </script>
+  <div id="content-container">${html}</div>
 </body>
-</html>
-      `;
+</html>`;
 
-      printWindow.document.open();
-      printWindow.document.write(printHtml);
-      printWindow.document.close();
+      // Render escaped static HTML inside an isolated hidden iframe (no script execution, no popup needed)
+      const iframe = document.createElement("iframe");
+      iframe.style.position = "fixed";
+      iframe.style.right = "0";
+      iframe.style.bottom = "0";
+      iframe.style.width = "0";
+      iframe.style.height = "0";
+      iframe.style.border = "0";
+      iframe.setAttribute("aria-hidden", "true");
+      iframe.srcdoc = printHtml;
+      iframe.onload = () => {
+        try {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+        } catch {
+          window.print();
+        } finally {
+          setTimeout(() => {
+            if (iframe.parentNode) {
+              iframe.parentNode.removeChild(iframe);
+            }
+          }, 1000);
+        }
+      };
+      document.body.appendChild(iframe);
     } catch (err) {
-      console.error("Print popup window blocked or failed, falling back:", err);
+      console.error("Print failed, falling back:", err);
       window.print();
     }
   };
@@ -2099,31 +1998,10 @@ export default function App() {
         onClose={() => setPricingModalOpen(false)}
         user={currentUser}
         userProfile={userProfile}
-        onPlanPurchased={(creditsAdded, planName) => {
-          setSuccessNotification(`¡Has adquirido el ${planName}! Se agregaron ${creditsAdded} revisiones de CV.`);
-          setTimeout(() => setSuccessNotification(null), 8000);
-        }}
         onRequireAuth={() => {
           setPricingModalOpen(false);
           setAuthModalInitialMode("register");
           setAuthModalOpen(true);
-        }}
-        onOpenSyncPayment={() => {
-          setPricingModalOpen(false);
-          setSyncPaymentModalOpen(true);
-        }}
-      />
-
-      <SyncPaymentModal
-        isOpen={syncPaymentModalOpen}
-        onClose={() => setSyncPaymentModalOpen(false)}
-        userId={currentUser?.uid || null}
-        userEmail={currentUser?.email || null}
-        onSuccess={(creditsAdded, planName) => {
-          setSuccessNotification(
-            `¡Pago acreditado con éxito! Se sumaron +${creditsAdded} revisiones a tu cuenta (${planName}).`
-          );
-          setTimeout(() => setSuccessNotification(null), 9000);
         }}
       />
     </div>

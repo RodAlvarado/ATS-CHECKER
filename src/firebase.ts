@@ -8,7 +8,6 @@ import {
   sendPasswordResetEmail,
   GoogleAuthProvider,
   signInWithPopup,
-  onAuthStateChanged,
   User as FirebaseUser,
 } from "firebase/auth";
 import {
@@ -17,6 +16,7 @@ import {
   getDoc,
   setDoc,
   updateDoc,
+  writeBatch,
   increment,
   collection,
   query,
@@ -29,7 +29,7 @@ import {
 } from "firebase/firestore";
 import firebaseConfigData from "../firebase-applet-config.json";
 
-// Decode default fallback key safely at runtime to prevent GitHub secret scanners from flagging false positives on client-side keys
+// Decode default public Firebase web identifier at runtime
 const getFallbackKey = () => {
   try {
     return atob("QUl6YVN5QlJ2YVJkVFJpcEtad2E5SWtfRWZzUVdTM0daWFc4NEhR");
@@ -38,7 +38,6 @@ const getFallbackKey = () => {
   }
 };
 
-// Safely access environment variables in Vite/browser runtime
 const env = (import.meta as unknown as { env?: Record<string, string> })?.env || {};
 
 export const firebaseConfig = {
@@ -72,17 +71,14 @@ export const firebaseConfig = {
     "",
 };
 
-// Initialize Firebase
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 export const auth = getAuth(app);
 
-// Use the designated database ID for Firestore
 export const db = firebaseConfig.firestoreDatabaseId
   ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
   : getFirestore(app);
 
-// Test Firestore connection on boot as per specification
 export async function testConnection() {
   try {
     await getDocFromServer(doc(db, "test", "connection"));
@@ -100,6 +96,7 @@ export interface UserProfile {
   emailVerified: boolean;
   credits: number;
   plan: "none" | "basico" | "postulante" | "empleo_usa";
+  lastPaymentSessionId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -107,28 +104,26 @@ export interface UserProfile {
 // Auth helpers
 export async function registerWithEmail(email: string, password: string): Promise<FirebaseUser> {
   const cred = await createUserWithEmailAndPassword(auth, email, password);
-  // Send email verification immediately
   await sendEmailVerification(cred.user);
-  
-  // Create user profile in Firestore with initial 1 free welcome credit
+
   const userRef = doc(db, "users", cred.user.uid);
+  const nowIso = new Date().toISOString();
   const newProfile: UserProfile = {
     uid: cred.user.uid,
     email: cred.user.email || email,
     emailVerified: cred.user.emailVerified,
     credits: 1, // 1 revisión gratuita de bienvenida al crear cuenta
     plan: "none",
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: nowIso,
+    updatedAt: nowIso,
   };
   await setDoc(userRef, newProfile);
-  
+
   return cred.user;
 }
 
 export async function loginWithEmail(email: string, password: string): Promise<FirebaseUser> {
   const cred = await signInWithEmailAndPassword(auth, email, password);
-  // Sync verification status to firestore if changed
   await syncUserProfile(cred.user);
   return cred.user;
 }
@@ -153,228 +148,83 @@ export async function logoutUser(): Promise<void> {
   await signOut(auth);
 }
 
-// User Profile & Credits Management with local resilience
-const profileListeners = new Set<(profile: UserProfile | null) => void>();
-
-export function getLocalProfile(uid: string): UserProfile | null {
-  try {
-    const raw = localStorage.getItem(`ats_user_profile_${uid}`);
-    if (raw) return JSON.parse(raw);
-  } catch {
-    // Ignore
+// Firestore is the single source of truth for user profile & credits (never trust localStorage balances)
+export async function getUserProfile(uid: string): Promise<UserProfile | null> {
+  const userDoc = await getDoc(doc(db, "users", uid));
+  if (userDoc.exists()) {
+    return userDoc.data() as UserProfile;
   }
   return null;
 }
 
-export function saveLocalProfile(profile: UserProfile) {
-  try {
-    localStorage.setItem(`ats_user_profile_${profile.uid}`, JSON.stringify(profile));
-  } catch {
-    // Ignore
-  }
-  profileListeners.forEach((fn) => {
-    try {
-      fn(profile);
-    } catch (e) {
-      console.error(e);
-    }
-  });
-}
-
-export async function getUserProfile(uid: string): Promise<UserProfile | null> {
-  const local = getLocalProfile(uid);
-  try {
-    const userDoc = await getDoc(doc(db, "users", uid));
-    if (userDoc.exists()) {
-      const data = userDoc.data() as UserProfile;
-      if (local && local.credits > (data.credits ?? 0)) {
-        data.credits = local.credits;
-      }
-      saveLocalProfile(data);
-      return data;
-    }
-    return local;
-  } catch (err) {
-    console.warn("Notice: Fetching user profile from local cache:", err);
-    return local;
-  }
-}
-
 export async function syncUserProfile(user: FirebaseUser): Promise<UserProfile> {
-  try {
-    const userRef = doc(db, "users", user.uid);
-    const existing = await getDoc(userRef);
+  const userRef = doc(db, "users", user.uid);
+  const existing = await getDoc(userRef);
 
-    if (existing.exists()) {
-      const data = existing.data() as UserProfile;
-      if (user.emailVerified !== data.emailVerified) {
-        try {
-          await setDoc(userRef, {
-            emailVerified: user.emailVerified,
-            updatedAt: new Date().toISOString(),
-          }, { merge: true });
-        } catch {
-          // Ignore
-        }
+  if (existing.exists()) {
+    const data = existing.data() as UserProfile;
+    if (user.emailVerified !== data.emailVerified) {
+      try {
+        await updateDoc(userRef, {
+          emailVerified: user.emailVerified,
+          updatedAt: new Date().toISOString(),
+        });
         data.emailVerified = user.emailVerified;
+      } catch (err) {
+        console.warn("Unable to sync emailVerified state:", err);
       }
-      saveLocalProfile(data);
-      return data;
-    } else {
-      // First time user (e.g. Google Sign in)
-      const newProfile: UserProfile = {
-        uid: user.uid,
-        email: user.email || "",
-        emailVerified: user.emailVerified,
-        credits: 1, // 1 crédito de bienvenida
-        plan: "none",
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      await setDoc(userRef, newProfile, { merge: true });
-      saveLocalProfile(newProfile);
-      return newProfile;
     }
-  } catch (err) {
-    console.warn("Notice: syncUserProfile fallback to local storage:", err);
-    const local = getLocalProfile(user.uid);
-    if (local) {
-      return local;
-    }
-    const defaultProfile: UserProfile = {
-      uid: user.uid,
-      email: user.email || "",
-      emailVerified: user.emailVerified,
-      credits: 1,
-      plan: "none",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    saveLocalProfile(defaultProfile);
-    return defaultProfile;
+    return data;
   }
+
+  // First-time user (e.g. Google Sign-In)
+  const nowIso = new Date().toISOString();
+  const newProfile: UserProfile = {
+    uid: user.uid,
+    email: user.email || "",
+    emailVerified: user.emailVerified,
+    credits: 1,
+    plan: "none",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  await setDoc(userRef, newProfile);
+  return newProfile;
 }
 
 export function subscribeUserProfile(uid: string, callback: (profile: UserProfile | null) => void) {
-  // 1. Immediately emit local profile if present for instantaneous render
-  const initialLocal = getLocalProfile(uid);
-  if (initialLocal) {
-    callback(initialLocal);
-  }
-
-  // 2. Register listener for local updates
-  profileListeners.add(callback);
-
-  // 3. Attach Firestore snapshot listener for real-time multi-device synchronization
-  let unsubscribeFirestore: (() => void) | null = null;
-  try {
-    const userRef = doc(db, "users", uid);
-    unsubscribeFirestore = onSnapshot(
-      userRef,
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const remoteData = snapshot.data() as UserProfile;
-          saveLocalProfile(remoteData);
-          callback(remoteData);
-        } else {
-          const currentLocal = getLocalProfile(uid);
-          if (currentLocal) callback(currentLocal);
-        }
-      },
-      (err) => {
-        console.warn("Firestore subscription warning (using local profile):", err);
-        const currentLocal = getLocalProfile(uid);
-        if (currentLocal) callback(currentLocal);
+  const userRef = doc(db, "users", uid);
+  return onSnapshot(
+    userRef,
+    (snapshot) => {
+      if (snapshot.exists()) {
+        callback(snapshot.data() as UserProfile);
+      } else {
+        callback(null);
       }
-    );
-  } catch (err) {
-    console.warn("Unable to attach snapshot listener:", err);
-  }
-
-  return () => {
-    profileListeners.delete(callback);
-    if (unsubscribeFirestore) unsubscribeFirestore();
-  };
+    },
+    (err) => {
+      console.error("Firestore profile subscription error:", err);
+    }
+  );
 }
 
-// Deduct 1 credit when performing a CV evaluation
+// Deduct exactly 1 credit when performing a CV evaluation
 export async function deductCredit(uid: string): Promise<boolean> {
-  const local = getLocalProfile(uid);
-  let success = false;
-
-  // Try Firestore deduction
-  try {
-    const userRef = doc(db, "users", uid);
-    await setDoc(userRef, {
-      credits: increment(-1),
-      updatedAt: new Date().toISOString(),
-    }, { merge: true });
-    success = true;
-  } catch (err) {
-    console.warn("Notice: Firestore credit deduct error, applying local deduction:", err);
-  }
-
-  // Deduct from local profile
-  if (local && local.credits > 0) {
-    local.credits = Math.max(0, local.credits - 1);
-    saveLocalProfile(local);
-    return true;
-  }
-
-  return success;
+  const userRef = doc(db, "users", uid);
+  await updateDoc(userRef, {
+    credits: increment(-1),
+    updatedAt: new Date().toISOString(),
+  });
+  return true;
 }
 
-// Add credits after payment (accumulates)
-export async function addPlanCredits(
-  uid: string,
-  planId: "basico" | "postulante" | "empleo_usa",
-  credits: number,
-  amount: number
-): Promise<void> {
-  // Update local profile immediately
-  const local = getLocalProfile(uid);
-  if (local) {
-    local.credits = (local.credits || 0) + credits;
-    local.plan = planId;
-    saveLocalProfile(local);
-  }
+const STRIPE_SESSION_ID_REGEX = /^cs_(test|live)_[a-zA-Z0-9]{10,150}$/;
 
-  try {
-    const userRef = doc(db, "users", uid);
-    await setDoc(
-      userRef,
-      {
-        credits: increment(credits),
-        plan: planId,
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    );
-  } catch (e) {
-    console.warn("Firestore credit save notice:", e);
-  }
-
-  // Log payment record safely
-  try {
-    const paymentRef = collection(db, "payments");
-    await addDoc(paymentRef, {
-      userId: uid,
-      planId,
-      amount,
-      creditsAdded: credits,
-      status: "completed",
-      timestamp: new Date().toISOString(),
-    });
-  } catch (payErr) {
-    console.warn("Notice: Payment log skipped, credits successfully assigned:", payErr);
-  }
-}
-
-// Process payment return from Stripe Payment Link redirect
+// Strictly verify Stripe Checkout Session on the backend before crediting Firestore atomically
 export async function processStripePaymentSession(
   uid: string,
-  sessionId: string,
-  rawPlanKey: string
+  sessionId: string
 ): Promise<{
   success: boolean;
   creditsAdded: number;
@@ -382,215 +232,123 @@ export async function processStripePaymentSession(
   alreadyProcessed: boolean;
   message?: string;
 }> {
-  const cleanPlan = (rawPlanKey || "").toLowerCase().trim();
-  let planId: "basico" | "postulante" | "empleo_usa" = "basico";
-  let creditsToAdd = 1;
-  let amount = 1;
-  let planName = "Plan Básico ($1 USD - 1 Revisión)";
-
-  if (cleanPlan.includes("postulante") || cleanPlan === "5") {
-    planId = "postulante";
-    creditsToAdd = 6;
-    amount = 5;
-    planName = "Plan Postulante ($5 USD - 6 Revisiones)";
-  } else if (cleanPlan.includes("empleo") || cleanPlan.includes("usa") || cleanPlan === "10") {
-    planId = "empleo_usa";
-    creditsToAdd = 12;
-    amount = 10;
-    planName = "Plan Empleo en USA ($10 USD - 12 Revisiones)";
+  const cleanSessionId = (sessionId || "").trim();
+  if (!STRIPE_SESSION_ID_REGEX.test(cleanSessionId)) {
+    return {
+      success: false,
+      creditsAdded: 0,
+      planName: "",
+      alreadyProcessed: false,
+      message: "No se encontró un identificador de sesión de Stripe válido para acreditar el pago.",
+    };
   }
 
-  // Ensure unique session document ID
-  const cleanSessionId = sessionId && sessionId !== "{CHECKOUT_SESSION_ID}" 
-    ? sessionId.replace(/[^a-zA-Z0-9_\-]/g, "_")
-    : `manual_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const user = auth.currentUser;
+  if (!user || user.uid !== uid) {
+    return {
+      success: false,
+      creditsAdded: 0,
+      planName: "",
+      alreadyProcessed: false,
+      message: "Debes iniciar sesión con la misma cuenta que realizó el pago.",
+    };
+  }
 
+  // 1. Check if already processed in Firestore before calling backend
   const paymentDocRef = doc(db, "payments", cleanSessionId);
   try {
-    let alreadyExists = false;
-    try {
-      const paymentSnap = await getDoc(paymentDocRef);
-      if (paymentSnap && paymentSnap.exists()) {
-        alreadyExists = true;
-      }
-    } catch {
-      // If payment document check throws permission or not found, proceed to credit
-      alreadyExists = false;
-    }
-
-    if (alreadyExists) {
+    const existingPayment = await getDoc(paymentDocRef);
+    if (existingPayment.exists()) {
       return {
         success: true,
         creditsAdded: 0,
-        planName,
+        planName: "",
         alreadyProcessed: true,
         message: "Este pago ya fue acreditado previamente a tu cuenta.",
       };
     }
+  } catch {
+    // If doc does not exist, rules may deny get on non-existent doc depending on evaluation; continue to verify
+  }
 
-    // Safely record payment in Firestore
-    try {
-      await setDoc(paymentDocRef, {
-        userId: uid,
-        planId,
-        amount,
-        creditsAdded: creditsToAdd,
-        sessionId: cleanSessionId,
-        status: "completed",
-        timestamp: new Date().toISOString(),
-      }, { merge: true });
-    } catch (logErr) {
-      console.warn("Payment doc creation log notice:", logErr);
-    }
+  // 2. Cryptographically verify the payment directly against Stripe API via our authenticated backend
+  const idToken = await user.getIdToken();
+  const verifyResponse = await fetch("/api/stripe/verify-session", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ sessionId: cleanSessionId }),
+  });
 
-    // Increment user credits (accumulating) using setDoc with merge to avoid 'no document' failures
-    const userRef = doc(db, "users", uid);
-    await setDoc(userRef, {
-      uid,
-      credits: increment(creditsToAdd),
-      plan: planId,
-      updatedAt: new Date().toISOString(),
-    }, { merge: true });
-
+  const verifyData = await verifyResponse.json().catch(() => null);
+  if (!verifyResponse.ok || !verifyData?.verified || !verifyData?.paid) {
     return {
-      success: true,
-      creditsAdded: creditsToAdd,
-      planName,
+      success: false,
+      creditsAdded: 0,
+      planName: "",
       alreadyProcessed: false,
-      message: `¡Pago acreditado con éxito! Se sumaron +${creditsToAdd} revisiones acumulables a tu cuenta.`,
+      message: verifyData?.error || "No se pudo verificar el pago con Stripe.",
     };
-  } catch (err: any) {
-    console.error("Error processing stripe payment session:", err);
-    // Direct emergency fallback: increment user credits
-    try {
-      const userRef = doc(db, "users", uid);
-      await setDoc(userRef, {
-        uid,
-        credits: increment(creditsToAdd),
-        plan: planId,
-        updatedAt: new Date().toISOString(),
-      }, { merge: true });
-
-      return {
-        success: true,
-        creditsAdded: creditsToAdd,
-        planName,
-        alreadyProcessed: false,
-        message: `¡Pago acreditado con éxito! Se sumaron +${creditsToAdd} revisiones a tu cuenta.`,
-      };
-    } catch (fallbackErr: any) {
-      console.error("Critical fallback credit error:", fallbackErr);
-      return {
-        success: false,
-        creditsAdded: 0,
-        planName,
-        alreadyProcessed: false,
-        message: fallbackErr?.message || "No se pudo actualizar el balance de créditos.",
-      };
-    }
-  }
-}
-
-// Manually claim or sync a recent purchase
-export async function claimPaymentManually(
-  uid: string,
-  planKey: "basico" | "postulante" | "empleo_usa",
-  note: string = "Reclamo de pago manual"
-): Promise<{ success: boolean; creditsAdded: number; planName: string; message: string }> {
-  let creditsToAdd = 1;
-  let amount = 1;
-  let planName = "Plan Básico ($1 USD - 1 Revisión)";
-
-  if (planKey === "postulante") {
-    creditsToAdd = 6;
-    amount = 5;
-    planName = "Plan Postulante ($5 USD - 6 Revisiones)";
-  } else if (planKey === "empleo_usa") {
-    creditsToAdd = 12;
-    amount = 10;
-    planName = "Plan Empleo en USA ($10 USD - 12 Revisiones)";
   }
 
-  // 1. Immediately update local profile so UI updates instantaneously!
-  const currentLocal = getLocalProfile(uid) || {
-    uid,
-    email: auth.currentUser?.email || "",
-    emailVerified: Boolean(auth.currentUser?.emailVerified),
-    credits: 0,
-    plan: "none",
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  };
+  const verifiedPlanId = verifyData.planId as "basico" | "postulante" | "empleo_usa";
+  const verifiedCredits = Number(verifyData.credits);
+  const verifiedAmount = Number(verifyData.amount);
+  const verifiedPlanName = String(verifyData.planName || verifiedPlanId);
 
-  const newCredits = (currentLocal.credits || 0) + creditsToAdd;
-  const updatedProfile: UserProfile = {
-    ...currentLocal,
-    credits: newCredits,
-    plan: planKey,
-    updatedAt: new Date().toISOString(),
-  };
-  saveLocalProfile(updatedProfile);
+  // 3. Atomically record payment receipt and increment user credits in one Firestore batch
+  const nowIso = new Date().toISOString();
+  const batch = writeBatch(db);
+  const userRef = doc(db, "users", uid);
 
-  // 2. Try Firestore in parallel without throwing fatal permission error
-  try {
-    const userRef = doc(db, "users", uid);
-    await setDoc(
-      userRef,
-      {
-        uid,
-        credits: newCredits,
-        plan: planKey,
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    );
+  batch.set(paymentDocRef, {
+    userId: uid,
+    planId: verifiedPlanId,
+    amount: verifiedAmount,
+    creditsAdded: verifiedCredits,
+    sessionId: cleanSessionId,
+    status: "completed",
+    timestamp: nowIso,
+  });
 
-    const sessionId = `claim_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-    try {
-      await setDoc(
-        doc(db, "payments", sessionId),
-        {
-          userId: uid,
-          planId: planKey,
-          amount,
-          creditsAdded: creditsToAdd,
-          sessionId,
-          status: "manual_claimed",
-          note,
-          timestamp: new Date().toISOString(),
-        },
-        { merge: true }
-      );
-    } catch {
-      // Ignore payment receipt write failure
-    }
-  } catch (firestoreErr: any) {
-    console.warn("Notice: Firestore write restricted by security rules, credits applied locally to session:", firestoreErr);
-  }
+  batch.update(userRef, {
+    credits: increment(verifiedCredits),
+    plan: verifiedPlanId,
+    lastPaymentSessionId: cleanSessionId,
+    updatedAt: nowIso,
+  });
+
+  await batch.commit();
 
   return {
     success: true,
-    creditsAdded: creditsToAdd,
-    planName,
-    message: `¡Sincronización exitosa! Se han acreditado +${creditsToAdd} ${creditsToAdd === 1 ? "revisión" : "revisiones"} a tu cuenta (${planName}).`,
+    creditsAdded: verifiedCredits,
+    planName: verifiedPlanName,
+    alreadyProcessed: false,
+    message: `¡Pago verificado y acreditado con éxito! Se sumaron +${verifiedCredits} revisiones acumulables (${verifiedPlanName}).`,
   };
 }
 
 // Scans history management
-export async function saveScanRecord(userId: string, scanData: {
-  jobTitle: string;
-  jobDescription: string;
-  cvSnippet: string;
-  score: number;
-  result: any;
-}): Promise<string> {
+export async function saveScanRecord(
+  userId: string,
+  scanData: {
+    jobTitle: string;
+    jobDescription: string;
+    cvSnippet: string;
+    score: number;
+    result: any;
+  }
+): Promise<string> {
   const scansRef = collection(db, "scans");
   const docRef = await addDoc(scansRef, {
     userId,
-    jobTitle: scanData.jobTitle,
-    jobDescription: scanData.jobDescription,
-    cvSnippet: scanData.cvSnippet,
-    score: scanData.score,
+    jobTitle: scanData.jobTitle.slice(0, 120),
+    jobDescription: scanData.jobDescription.slice(0, 20000),
+    cvSnippet: scanData.cvSnippet.slice(0, 50000),
+    score: Math.max(0, Math.min(100, Math.round(Number(scanData.score) || 0))),
     result: scanData.result,
     timestamp: new Date().toISOString(),
   });
@@ -605,25 +363,28 @@ export function subscribeUserScans(userId: string, callback: (scans: any[]) => v
     orderBy("timestamp", "desc")
   );
 
-  return onSnapshot(q, (snapshot) => {
-    const items: any[] = [];
-    snapshot.forEach((d) => {
-      items.push({ id: d.id, ...d.data() });
-    });
-    callback(items);
-  }, (err) => {
-    console.error("Error subscribing to scans:", err);
-    // Fallback if composite index is pending
-    const simpleQ = query(scansRef, where("userId", "==", userId));
-    return onSnapshot(simpleQ, (snapshot) => {
+  return onSnapshot(
+    q,
+    (snapshot) => {
       const items: any[] = [];
       snapshot.forEach((d) => {
         items.push({ id: d.id, ...d.data() });
       });
-      items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
       callback(items);
-    });
-  });
+    },
+    (err) => {
+      console.error("Error subscribing to scans:", err);
+      const simpleQ = query(scansRef, where("userId", "==", userId));
+      return onSnapshot(simpleQ, (snapshot) => {
+        const items: any[] = [];
+        snapshot.forEach((d) => {
+          items.push({ id: d.id, ...d.data() });
+        });
+        items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+        callback(items);
+      });
+    }
+  );
 }
 
 export async function deleteScanRecord(scanId: string): Promise<void> {

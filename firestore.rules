@@ -1,43 +1,168 @@
 rules_version = '2';
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Global Safety Net: default-deny catch-all
+    // 1. Global Default-Deny Safety Net
     match /{document=**} {
       allow read, write: if false;
     }
 
+    // --- Reusable Hardened Helpers ---
     function isSignedIn() {
       return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
     }
 
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    // User profiles & credit state (owner only)
+    function isValidStripeSessionId(id) {
+      return id is string && id.size() >= 18 && id.size() <= 160 && id.matches('^cs_(test|live)_[a-zA-Z0-9]+$');
+    }
+
+    function isIsoDate(val) {
+      return val is string && val.size() >= 10 && val.size() <= 40;
+    }
+
+    function isValidPlan(plan) {
+      return plan in ['none', 'basico', 'postulante', 'empleo_usa'];
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'emailVerified', 'credits', 'plan', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'emailVerified', 'credits', 'plan', 'lastPaymentSessionId', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId
+        && data.email is string && data.email.size() <= 254
+        && data.emailVerified is bool
+        && data.credits is int && data.credits >= 0 && data.credits <= 500
+        && isValidPlan(data.plan)
+        && isIsoDate(data.createdAt)
+        && isIsoDate(data.updatedAt)
+        && (!('lastPaymentSessionId' in data) || isValidStripeSessionId(data.lastPaymentSessionId));
+    }
+
+    function isValidUserCreate(data, userId) {
+      return isValidUser(data, userId)
+        && !('lastPaymentSessionId' in data)
+        && data.credits == 1
+        && data.plan == 'none'
+        && data.emailVerified == (request.auth.token.email_verified == true);
+    }
+
+    function isSyncEmailAction() {
+      return incoming().diff(existing()).affectedKeys().hasOnly(['emailVerified', 'updatedAt'])
+        && incoming().emailVerified == (request.auth.token.email_verified == true);
+    }
+
+    function isDeductCreditAction() {
+      return isVerifiedEmail()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'updatedAt'])
+        && existing().credits >= 1
+        && incoming().credits == existing().credits - 1;
+    }
+
+    function isRedeemPaymentAction(userId) {
+      return isVerifiedEmail()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'plan', 'lastPaymentSessionId', 'updatedAt'])
+        && 'lastPaymentSessionId' in incoming()
+        && isValidStripeSessionId(incoming().lastPaymentSessionId)
+        && !exists(/databases/$(database)/documents/payments/$(incoming().lastPaymentSessionId))
+        && existsAfter(/databases/$(database)/documents/payments/$(incoming().lastPaymentSessionId))
+        && getAfter(/databases/$(database)/documents/payments/$(incoming().lastPaymentSessionId)).data.userId == userId
+        && getAfter(/databases/$(database)/documents/payments/$(incoming().lastPaymentSessionId)).data.planId == incoming().plan
+        && incoming().credits == existing().credits + getAfter(/databases/$(database)/documents/payments/$(incoming().lastPaymentSessionId)).data.creditsAdded;
+    }
+
+    function isValidScan(data) {
+      return data.keys().hasAll(['userId', 'jobTitle', 'jobDescription', 'cvSnippet', 'score', 'result', 'timestamp'])
+        && data.keys().hasOnly(['userId', 'jobTitle', 'jobDescription', 'cvSnippet', 'score', 'result', 'timestamp'])
+        && data.userId is string && data.userId == request.auth.uid
+        && data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 120
+        && data.jobDescription is string && data.jobDescription.size() >= 1 && data.jobDescription.size() <= 20000
+        && data.cvSnippet is string && data.cvSnippet.size() <= 50000
+        && data.score is int && data.score >= 0 && data.score <= 100
+        && data.result is map
+        && isIsoDate(data.timestamp);
+    }
+
+    function isValidPaymentPlanMapping(planId, amount, creditsAdded) {
+      return (planId == 'basico' && amount == 1 && creditsAdded == 1)
+        || (planId == 'postulante' && amount == 5 && creditsAdded == 6)
+        || (planId == 'empleo_usa' && amount == 10 && creditsAdded == 12);
+    }
+
+    function isValidPayment(data, paymentId) {
+      return data.keys().hasAll(['userId', 'planId', 'amount', 'creditsAdded', 'sessionId', 'status', 'timestamp'])
+        && data.keys().hasOnly(['userId', 'planId', 'amount', 'creditsAdded', 'sessionId', 'status', 'timestamp'])
+        && data.userId is string && data.userId == request.auth.uid
+        && data.sessionId is string && data.sessionId == paymentId
+        && data.status == 'completed'
+        && data.planId is string
+        && data.amount is int
+        && data.creditsAdded is int
+        && isValidPaymentPlanMapping(data.planId, data.amount, data.creditsAdded)
+        && isIsoDate(data.timestamp);
+    }
+
+    // --- Collection Rules ---
+
+    // Users: strict owner-only PII isolation, no user listing, strict action-based updates
     match /users/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
-    }
-
-    // Saved CV scans history per user
-    match /scans/{scanId} {
-      allow get, list, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
-      allow update: if isSignedIn() && resource.data.userId == request.auth.uid && request.resource.data.userId == request.auth.uid;
-    }
-
-    // Payment transactions / receipt records
-    match /payments/{paymentId} {
-      allow get: if isSignedIn() && (resource == null || resource.data.userId == request.auth.uid);
-      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
-      allow update: if false;
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(userId) && isOwner(userId) && isValidUserCreate(incoming(), userId);
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && (
+          isSyncEmailAction()
+          || isDeductCreditAction()
+          || isRedeemPaymentAction(userId)
+        );
       allow delete: if false;
+    }
+
+    // Scans: strictly private per user with enforced list query filtering and payload caps
+    match /scans/{scanId} {
+      allow get: if isSignedIn() && isValidId(scanId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isSignedIn() && isVerifiedEmail() && isValidId(scanId) && isValidScan(incoming());
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(scanId) && existing().userId == request.auth.uid;
+    }
+
+    // Payments: immutable receipts, strict Stripe session ID format, atomic batch sync with user credits
+    match /payments/{paymentId} {
+      allow get: if isSignedIn() && isValidId(paymentId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isVerifiedEmail()
+        && isValidStripeSessionId(paymentId)
+        && isValidPayment(incoming(), paymentId)
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastPaymentSessionId == paymentId;
+      allow update, delete: if false;
     }
   }
 }

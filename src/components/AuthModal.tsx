@@ -38,8 +38,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
     try {
       if (mode === "register") {
-        if (password.length < 6) {
-          throw new Error("La contraseña debe tener al menos 6 caracteres.");
+        if (password.length < 8) {
+          throw new Error("La contraseña debe tener al menos 8 caracteres.");
         }
         await registerWithEmail(email.trim(), password);
         setInfoMessage(
@@ -53,7 +53,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       } else if (mode === "reset") {
         await sendPasswordReset(email.trim());
         setInfoMessage(
-          "Hemos enviado las instrucciones para restablecer tu contraseña a tu correo electrónico."
+          "Si existe una cuenta asociada a este correo, recibirás las instrucciones para restablecer tu contraseña."
         );
       }
     } catch (err: any) {
@@ -61,12 +61,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       let msg = err?.message || "Ocurrió un error al procesar tu solicitud.";
       if (msg.includes("auth/email-already-in-use")) {
         msg = "Ya existe una cuenta registrada con este correo. Inicia sesión.";
-      } else if (msg.includes("auth/invalid-credential") || msg.includes("auth/wrong-password")) {
+      } else if (
+        msg.includes("auth/invalid-credential") ||
+        msg.includes("auth/wrong-password") ||
+        msg.includes("auth/user-not-found")
+      ) {
         msg = "Correo o contraseña incorrectos. Por favor verifica tus credenciales.";
-      } else if (msg.includes("auth/user-not-found")) {
-        msg = "No existe ninguna cuenta asociada a este correo.";
       } else if (msg.includes("auth/invalid-email")) {
         msg = "Por favor ingresa un correo electrónico válido.";
+      } else if (msg.includes("auth/too-many-requests")) {
+        msg = "Demasiados intentos fallidos. Espera unos minutos e intenta nuevamente.";
       }
       setError(msg);
     } finally {
@@ -233,7 +237,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
                 {mode === "register" && (
                   <p className="text-[10px] text-slate-500 mt-1">
-                    Mínimo 6 caracteres. Te enviaremos un correo de verificación.
+                    Mínimo 8 caracteres. Te enviaremos un correo de verificación.
                   </p>
                 )}
               </div>

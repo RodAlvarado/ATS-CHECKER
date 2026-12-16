@@ -1,9 +1,42 @@
+import { auth } from "../firebase";
+
 export async function warmUpServer(): Promise<void> {
   try {
     await fetch("/api/health", { method: "GET", cache: "no-store" });
   } catch {
     // Silent warm-up ping; ignore errors
   }
+}
+
+export async function getAuthHeaders(extraHeaders?: Record<string, string>): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...(extraHeaders || {}) };
+  const user = auth.currentUser;
+  if (user) {
+    try {
+      const token = await user.getIdToken();
+      if (token) {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
+    } catch (err) {
+      console.warn("Unable to retrieve auth token:", err);
+    }
+  }
+  return headers;
+}
+
+export async function fetchWithAuth(url: string, init: RequestInit = {}): Promise<Response> {
+  const baseHeaders: Record<string, string> = {};
+  if (init.headers) {
+    const incoming = new Headers(init.headers);
+    incoming.forEach((value, key) => {
+      baseHeaders[key] = value;
+    });
+  }
+  const authHeaders = await getAuthHeaders(baseHeaders);
+  return fetch(url, {
+    ...init,
+    headers: authHeaders,
+  });
 }
 
 function isRetryableNetworkError(err: unknown): boolean {
@@ -26,29 +59,21 @@ export async function postJsonWithRetry<T = any>(
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
+      const headers = await getAuthHeaders({ "Content-Type": "application/json" });
       const response = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
       });
 
-      const contentType = response.headers.get("content-type") || "";
       const rawText = await response.text();
       let data: any = null;
 
       if (rawText) {
-        if (contentType.includes("application/json")) {
-          try {
-            data = JSON.parse(rawText);
-          } catch {
-            data = null;
-          }
-        } else {
-          try {
-            data = JSON.parse(rawText);
-          } catch {
-            data = null;
-          }
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = null;
         }
       }
 
@@ -84,7 +109,6 @@ export async function postJsonWithRetry<T = any>(
       lastError = err instanceof Error ? err : new Error(String(err));
 
       if (isRetryableNetworkError(err) && attempt < maxRetries) {
-        // Wait briefly and retry (handles Render cold starts and proxy keep-alive resets)
         await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)));
         continue;
       }

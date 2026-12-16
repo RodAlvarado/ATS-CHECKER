@@ -1,16 +1,15 @@
 import React, { useState } from "react";
-import { X, Check, Zap, Shield, Sparkles, CreditCard, ArrowRight, Award } from "lucide-react";
+import { X, Check, Shield, Sparkles, CreditCard, ArrowRight } from "lucide-react";
 import AtsCheckerLogo from "./AtsCheckerLogo";
-import { addPlanCredits, UserProfile } from "../firebase";
+import { UserProfile } from "../firebase";
+import { postJsonWithRetry } from "../utils/api";
 
 interface PricingModalProps {
   isOpen: boolean;
   onClose: () => void;
   user: any | null;
   userProfile: UserProfile | null;
-  onPlanPurchased: (creditsAdded: number, planName: string) => void;
   onRequireAuth: () => void;
-  onOpenSyncPayment?: () => void;
 }
 
 export const PricingModal: React.FC<PricingModalProps> = ({
@@ -18,9 +17,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
   onClose,
   user,
   userProfile,
-  onPlanPurchased,
   onRequireAuth,
-  onOpenSyncPayment,
 }) => {
   const [loadingPlan, setLoadingPlan] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -110,55 +107,28 @@ export const PricingModal: React.FC<PricingModalProps> = ({
     setLoadingPlan(plan.id);
 
     try {
-      // Direct Stripe Payment Link navigation with customer tracking
-      if (plan.stripeLink) {
-        const stripeUrl = new URL(plan.stripeLink);
-        stripeUrl.searchParams.set("client_reference_id", user.uid);
-        if (user.email) {
-          stripeUrl.searchParams.set("prefilled_email", user.email);
-        }
-        localStorage.setItem("pending_stripe_checkout", JSON.stringify({
+      // Preferred secure flow: create a server-bound Stripe Checkout Session with verified UID & return URL
+      const sessionData = await postJsonWithRetry<{ url?: string; sessionId?: string }>(
+        "/api/stripe/create-checkout-session",
+        {
           planId: plan.id,
-          planName: plan.name,
-          credits: plan.credits,
-          amount: plan.priceNum,
-          timestamp: Date.now(),
-        }));
-        window.location.href = stripeUrl.toString();
+          returnUrl: window.location.origin + window.location.pathname,
+        },
+        {
+          retries: 1,
+          fallbackErrorMessage: "Error al conectar con la pasarela de pagos.",
+        }
+      );
+
+      if (sessionData.url) {
+        window.location.href = sessionData.url;
         return;
       }
 
-      // Fallback backend session creation
-      const response = await fetch("/api/stripe/create-checkout-session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          planId: plan.id,
-          userId: user.uid,
-          userEmail: user.email,
-          returnUrl: window.location.origin + window.location.pathname,
-        }),
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || "Error al conectar con la pasarela de pagos.");
-      }
-
-      const sessionData = await response.json();
-
-      if (sessionData.simulated) {
-        // In preview sandbox: award credits immediately and record payment
-        await addPlanCredits(user.uid, plan.id, plan.credits, plan.priceNum);
-        onPlanPurchased(plan.credits, plan.name);
-        onClose();
-      } else if (sessionData.url) {
-        // Real Stripe checkout redirect
-        window.location.href = sessionData.url;
-      }
+      throw new Error("No se recibió la URL de pago desde Stripe.");
     } catch (err: any) {
       console.error("Payment error:", err);
-      setError(err?.message || "No se pudo procesar la solicitud de pago.");
+      setError(err?.message || "No se pudo iniciar el pago seguro con Stripe.");
     } finally {
       setLoadingPlan(null);
     }
@@ -167,7 +137,6 @@ export const PricingModal: React.FC<PricingModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 overflow-y-auto animate-fadeIn">
       <div className="relative w-full max-w-4xl bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden my-6">
-        
         {/* Modal Header */}
         <div className="bg-linear-to-r from-slate-900 via-blue-950 to-slate-900 p-6 sm:p-8 text-white relative text-center">
           <button
@@ -232,7 +201,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                   <div className="text-center pb-4 border-b border-slate-100">
                     <h3 className="font-bold text-base text-slate-900">{plan.name}</h3>
                     <p className="text-[11px] text-slate-500 mt-0.5">{plan.description}</p>
-                    
+
                     <div className="mt-3 flex items-baseline justify-center space-x-1">
                       <span className="text-3xl font-black text-slate-900">{plan.price}</span>
                       <span className="text-xs font-semibold text-slate-500">USD</span>
@@ -279,26 +248,6 @@ export const PricingModal: React.FC<PricingModalProps> = ({
               </div>
             ))}
           </div>
-
-          {/* Sync Payment Helper if user paid and balance hasn't refreshed */}
-          {user && onOpenSyncPayment && (
-            <div className="p-3 bg-blue-50/80 border border-blue-200 rounded-xl flex items-center justify-between text-xs text-blue-900">
-              <div className="flex items-center space-x-2">
-                <Zap className="w-4 h-4 text-blue-600 shrink-0" />
-                <span>¿Completaste tu pago en Stripe y aún no ves tus revisiones?</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenSyncPayment();
-                }}
-                className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg transition-colors cursor-pointer text-[11px] shrink-0 ml-2"
-              >
-                Sincronizar mi pago ahora
-              </button>
-            </div>
-          )}
 
           {/* Guarantee / Trust footer */}
           <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-4 text-slate-600 text-xs">

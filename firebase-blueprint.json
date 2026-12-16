@@ -1,52 +1,64 @@
 {
   "entities": {
     "User": {
-      "fields": {
-        "uid": { "type": "string" },
-        "email": { "type": "string" },
+      "title": "User",
+      "description": "Authenticated user account profile, verification status, and ATS scan credit balance.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
         "emailVerified": { "type": "boolean" },
-        "credits": { "type": "number" },
-        "plan": { "type": "string" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
-      }
+        "credits": { "type": "integer" },
+        "plan": { "type": "string", "enum": ["none", "basico", "postulante", "empleo_usa"] },
+        "lastPaymentSessionId": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["uid", "email", "emailVerified", "credits", "plan", "createdAt", "updatedAt"]
     },
     "Scan": {
-      "fields": {
-        "id": { "type": "string" },
-        "userId": { "type": "string" },
-        "jobTitle": { "type": "string" },
-        "jobDescription": { "type": "string" },
-        "cvSnippet": { "type": "string" },
-        "score": { "type": "number" },
-        "result": { "type": "map" },
-        "timestamp": { "type": "string" }
-      }
+      "title": "Scan",
+      "description": "Saved ATS evaluation history record owned by a single user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "jobTitle": { "type": "string", "maxLength": 120 },
+        "jobDescription": { "type": "string", "maxLength": 20000 },
+        "cvSnippet": { "type": "string", "maxLength": 50000 },
+        "score": { "type": "integer" },
+        "result": { "type": "object" },
+        "timestamp": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["userId", "jobTitle", "jobDescription", "cvSnippet", "score", "result", "timestamp"]
     },
     "Payment": {
-      "fields": {
-        "id": { "type": "string" },
-        "userId": { "type": "string" },
-        "planId": { "type": "string" },
-        "amount": { "type": "number" },
-        "creditsAdded": { "type": "number" },
-        "status": { "type": "string" },
-        "timestamp": { "type": "string" }
-      }
+      "title": "Payment",
+      "description": "Immutable Stripe checkout receipt keyed by Stripe Checkout Session ID.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "planId": { "type": "string", "enum": ["basico", "postulante", "empleo_usa"] },
+        "amount": { "type": "integer" },
+        "creditsAdded": { "type": "integer" },
+        "sessionId": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["completed"] },
+        "timestamp": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["userId", "planId", "amount", "creditsAdded", "sessionId", "status", "timestamp"]
     }
   },
   "firestore": {
-    "users": {
-      "entity": "User",
-      "path": "/users/{userId}"
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Private user profile and credit balance; strictly owner-only."
     },
-    "scans": {
-      "entity": "Scan",
-      "path": "/scans/{scanId}"
+    "/scans/{scanId}": {
+      "schema": { "$ref": "#/entities/Scan" },
+      "description": "User-owned ATS CV evaluation history records."
     },
-    "payments": {
-      "entity": "Payment",
-      "path": "/payments/{paymentId}"
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Immutable payment receipts keyed by Stripe Checkout Session ID."
     }
   }
 }
