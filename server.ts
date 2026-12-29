@@ -435,16 +435,16 @@ async function generateContentWithRetry(params: {
   model?: string;
 }): Promise<any> {
   const ai = getAiClient();
-  const primaryModel = params.model || "gemini-4-hydrogen";
+  const primaryModel = params.model || "gemini-helium";
   const modelsToTry = Array.from(
-    new Set([primaryModel, "gemini-4-hydrogen", "gemini-3.1-flash-lite"])
+    new Set([primaryModel, "gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"])
   );
 
   let lastError: any = null;
 
   for (const model of modelsToTry) {
     let attempts = 2;
-    let delay = 1000;
+    let delay = 1200;
 
     while (attempts > 0) {
       try {
@@ -468,7 +468,9 @@ async function generateContentWithRetry(params: {
           errMessage.includes("UNAVAILABLE") ||
           errMessage.includes("high demand") ||
           errMessage.includes("429") ||
-          errMessage.includes("RESOURCE_EXHAUSTED");
+          errMessage.includes("RESOURCE_EXHAUSTED") ||
+          errMessage.includes("fetch failed") ||
+          errMessage.includes("ETIMEDOUT");
 
         if (isTransient) {
           console.warn(`Transient Gemini API error with ${model}: ${errMessage}. Retrying in ${delay}ms...`);
@@ -486,14 +488,69 @@ async function generateContentWithRetry(params: {
   throw lastError || new Error("Failed to generate content with Gemini API after retries.");
 }
 
+function escapeControlCharsInsideJsonStrings(raw: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === "\n") {
+        out += "\\n";
+      } else if (ch === "\r") {
+        out += "\\r";
+      } else if (ch === "\t") {
+        out += "\\t";
+      } else {
+        const code = ch.charCodeAt(0);
+        out += code < 0x20 ? " " : ch;
+      }
+    } else {
+      if (ch === '"') {
+        inString = true;
+      }
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function robustParseJson(text: string): any {
   let cleaned = text.trim();
   if (cleaned.startsWith("```")) {
-    cleaned = cleaned.replace(/^```(?:json)?\n?/i, "");
-    cleaned = cleaned.replace(/\n?```$/, "");
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, "");
+    cleaned = cleaned.replace(/\s*```$/, "");
     cleaned = cleaned.trim();
   }
-  return JSON.parse(cleaned);
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // Extract outermost JSON object if extra prose surrounded it
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    const candidate =
+      firstBrace !== -1 && lastBrace > firstBrace
+        ? cleaned.slice(firstBrace, lastBrace + 1)
+        : cleaned;
+
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      // Recover from unescaped raw newlines/control chars inside JSON string values
+      return JSON.parse(escapeControlCharsInsideJsonStrings(candidate));
+    }
+  }
 }
 
 // --- INPUT & FILE VALIDATION HELPERS ---
@@ -786,7 +843,7 @@ Divide tus recomendaciones en viñetas simples y accionables bajo estos tres pil
       contents.push({ text: userPrompt });
 
       const response = await generateContentWithRetry({
-        model: "gemini-4-hydrogen",
+        model: "gemini-helium",
         contents: contents,
         config: {
           systemInstruction: systemInstruction,
@@ -926,7 +983,7 @@ Devuelve la respuesta en formato JSON con la siguiente estructura:
       const userPrompt = `<BULLET>\n${bullet.trim()}\n</BULLET>\n<JOB_DESCRIPTION>\n${safeJd || "No provisto"}\n</JOB_DESCRIPTION>`;
 
       const response = await generateContentWithRetry({
-        model: "gemini-4-hydrogen",
+        model: "gemini-helium",
         contents: userPrompt,
         config: {
           systemInstruction: systemInstruction,
@@ -1028,7 +1085,7 @@ Ciudad, País | Teléfono | Correo Electrónico | Enlace a LinkedIn
 REGLAS DE FORMATO CRÍTICAS:
 1. IDIOMA: Todo el borrador de CV ("optimizedCvDraft") debe estar estrictamente en INGLÉS.
 2. NINGUNA INFORMACIÓN DISCRIMINATORIA: Elimina por completo fotos, estado civil, fecha de nacimiento, edad, género o dirección exacta.
-3. NUEVAS LÍNEAS REALES: Nunca generes secuencias literales "\\N" o "\\n". Usa saltos de línea reales de Markdown.
+3. JSON VÁLIDO: Devuelve estrictamente JSON válido. Dentro de las cadenas JSON usa saltos de línea estándar escapados de JSON (nunca doble barra invertida ni "\\N").
 4. SIN HTML: No incluyas etiquetas HTML.
 
 Devuelve la respuesta en formato JSON con la siguiente estructura exacta:
@@ -1041,7 +1098,7 @@ Devuelve la respuesta en formato JSON con la siguiente estructura exacta:
       const userPrompt = `<JOB_DESCRIPTION>\n${jobDescription.trim()}\n</JOB_DESCRIPTION>\n\n<CANDIDATE_CV>\n${cvText.trim()}\n</CANDIDATE_CV>`;
 
       const response = await generateContentWithRetry({
-        model: "gemini-4-hydrogen",
+        model: "gemini-helium",
         contents: userPrompt,
         config: {
           systemInstruction: systemInstruction,
@@ -1063,9 +1120,38 @@ Devuelve la respuesta en formato JSON con la siguiente estructura exacta:
       }
 
       const parsedResult = robustParseJson(responseText);
-      res.json(parsedResult);
+      if (
+        !parsedResult ||
+        typeof parsedResult.optimizedCvDraft !== "string" ||
+        !parsedResult.optimizedCvDraft.trim()
+      ) {
+        throw new Error("Invalid optimized CV structure returned by model");
+      }
+
+      res.json({
+        optimizedCvDraft: parsedResult.optimizedCvDraft,
+        summaryOfImprovements:
+          typeof parsedResult.summaryOfImprovements === "string"
+            ? parsedResult.summaryOfImprovements
+            : "Se aplicaron mejoras de formato Harvard ATS, verbos de acción en inglés y métricas de impacto.",
+      });
     } catch (error: any) {
       console.error("Error generating optimized CV:", error);
+      const msg = error?.message || String(error);
+      const isQuotaOrOverload =
+        msg.includes("quota") ||
+        msg.includes("429") ||
+        msg.includes("RESOURCE_EXHAUSTED") ||
+        msg.includes("503") ||
+        msg.includes("UNAVAILABLE") ||
+        msg.includes("high demand");
+
+      if (isQuotaOrOverload) {
+        return res.status(503).json({
+          error: "El motor de IA está temporalmente ocupado. Espera unos segundos e intenta nuevamente.",
+        });
+      }
+
       res.status(500).json({
         error: "Error interno al optimizar el CV completo. Intenta nuevamente.",
       });

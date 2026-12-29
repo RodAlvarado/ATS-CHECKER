@@ -394,12 +394,38 @@ export default function App() {
     setError(null);
 
     try {
+      let effectiveCvText = (cvText || evaluationResult?.extractedCvText || "").trim();
+
+      if (!effectiveCvText && evaluationResult) {
+        const expText = (evaluationResult.parsedExperiences || [])
+          .map((exp) => `${exp.companyAndRole}\n${(exp.bullets || []).map((b) => `- ${b}`).join("\n")}`)
+          .join("\n\n");
+        effectiveCvText = [
+          evaluationResult.parsedName,
+          evaluationResult.parsedTitle,
+          evaluationResult.parsedContactInfo,
+          evaluationResult.parsedSummary,
+          expText,
+          (evaluationResult.parsedSkills || []).join(", "),
+        ]
+          .filter(Boolean)
+          .join("\n\n")
+          .trim();
+      }
+
+      if (!effectiveCvText) {
+        throw new Error("No se encontró texto del CV para optimizar. Vuelve al Paso 1 y sube tu archivo nuevamente.");
+      }
+
       const result = await postJsonWithRetry<{
         optimizedCvDraft: string;
         summaryOfImprovements: string;
       }>(
         "/api/generate-optimized-cv",
-        { jobDescription, cvText },
+        {
+          jobDescription: jobDescription.slice(0, 20000),
+          cvText: effectiveCvText.slice(0, 50000),
+        },
         {
           retries: 2,
           fallbackErrorMessage: "Error al generar la optimización total.",
