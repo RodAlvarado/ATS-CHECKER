@@ -810,7 +810,7 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <div className="flex items-center space-x-2">
+              <div className="flex flex-wrap items-center justify-center gap-2">
                 <button
                   onClick={() => setPricingModalOpen(true)}
                   className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold rounded-xl border border-amber-200 text-xs flex items-center space-x-1 transition-colors cursor-pointer"
@@ -834,9 +834,10 @@ export default function App() {
                     setAuthModalInitialMode("register");
                     setAuthModalOpen(true);
                   }}
-                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs shadow-xs transition-colors cursor-pointer"
+                  className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs shadow-xs transition-colors cursor-pointer flex items-center space-x-1.5"
                 >
-                  Registrarse
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>Regístrate y ten 2 evaluaciones gratis</span>
                 </button>
               </div>
             )}
@@ -1187,7 +1188,7 @@ export default function App() {
                   <div className="flex items-center space-x-2 px-4 py-1.5 rounded-full bg-blue-50/80 border border-blue-200 text-xs text-blue-900">
                     <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                     <span>
-                      Al crear tu cuenta recibes <strong>1 revisión gratuita</strong> de bienvenida.
+                      Al crear tu cuenta recibes <strong>2 evaluaciones gratis</strong> de bienvenida.
                     </span>
                     <button
                       type="button"
@@ -1221,7 +1222,7 @@ export default function App() {
                     >
                       <span>
                         {!currentUser
-                          ? "Analizar (1 revisión gratuita)"
+                          ? "Analizar (2 evaluaciones gratis)"
                           : `Analizar Compatibilidad (Consume 1)`}
                       </span>
                       <ArrowRight className="w-4 h-4" />

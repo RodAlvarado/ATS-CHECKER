@@ -62,7 +62,7 @@ service cloud.firestore {
     function isValidUserCreate(data, userId) {
       return isValidUser(data, userId)
         && !('lastPaymentSessionId' in data)
-        && data.credits == 1
+        && data.credits == 2
         && data.plan == 'none'
         && data.emailVerified == (request.auth.token.email_verified == true);
     }

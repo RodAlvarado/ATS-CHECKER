@@ -112,7 +112,7 @@ export async function registerWithEmail(email: string, password: string): Promis
     uid: cred.user.uid,
     email: cred.user.email || email,
     emailVerified: cred.user.emailVerified,
-    credits: 1, // 1 revisión gratuita de bienvenida al crear cuenta
+    credits: 2, // 2 evaluaciones gratuitas de bienvenida al crear cuenta
     plan: "none",
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -183,7 +183,7 @@ export async function syncUserProfile(user: FirebaseUser): Promise<UserProfile> 
     uid: user.uid,
     email: user.email || "",
     emailVerified: user.emailVerified,
-    credits: 1,
+    credits: 2, // 2 evaluaciones gratuitas de bienvenida
     plan: "none",
     createdAt: nowIso,
     updatedAt: nowIso,

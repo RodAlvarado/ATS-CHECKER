@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   registerWithEmail,
   loginWithEmail,
@@ -27,6 +27,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setMode(initialMode);
+      setError(null);
+      setInfoMessage(null);
+    }
+  }, [isOpen, initialMode]);
 
   if (!isOpen) return null;
 
@@ -129,7 +137,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {mode === "reset" && "Recuperar Contraseña"}
           </h3>
           <p className="text-xs text-blue-200/80 mt-1 max-w-xs mx-auto">
-            Acceso profesional a evaluación y optimización de CVs para el mercado de Estados Unidos.
+            {mode === "register"
+              ? "Regístrate ahora y recibe 2 evaluaciones gratis para optimizar tu CV al estándar de Estados Unidos."
+              : "Acceso profesional a evaluación y optimización de CVs para el mercado de Estados Unidos."}
           </p>
         </div>
 
